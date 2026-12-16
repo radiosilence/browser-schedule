@@ -33,6 +33,10 @@ jobs:
     name: Changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # `gh run list`, for the last commit on main whose run passed.
+      actions: read
     outputs:
       app: ${{ steps.filter.outputs.app }}
       release: ${{ steps.filter.outputs.release }}
@@ -44,28 +48,24 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
-          HEAD_REF: ${{ github.head_ref }}
           GH_TOKEN: ${{ github.token }}
         # `app` decides whether this run takes a macOS runner, from a pool
         # every macOS job on the account shares.
         #
-        # A pull request takes one when it changes anything the app is built
-        # from, compared with its base (the merge commit's first parent).
+        # A pull request never takes one: main is where the app is tested. A
+        # push to main takes one to release, or when it changes anything the
+        # app is built from since the last commit on main whose run passed, so
+        # a push whose run the next one cancelled is still tested.
         # Allowlisted, so a new top-level directory of code needs adding here.
-        # Markdown is documentation wherever it sits.
-        #
-        # A push to main takes one only to release, since its pull request
-        # already tested the same tree. A manual run, or a diff that cannot be
-        # worked out, takes one.
+        # Markdown is documentation wherever it sits. A manual run, or a diff
+        # that cannot be worked out, takes one.
         #
         # Whether this run releases is the one answer the release job reads,
         # independent of the diff: on main, a push whose commit changes VERSION,
         # or a manual run, while VERSION has no GitHub release and is above the
         # latest one. Only the commit that changes VERSION releases, so a push
         # landing while a release is still running cannot release it again; a
-        # manual run retries a release that never happened. A pull request that
-        # changes VERSION (or on a `release-v*` branch) is a release PR and
-        # builds; it publishes nothing.
+        # manual run retries a release that never happened.
         run: |
           app=true release=false
           version=$(tr -d '[:space:]' < VERSION)
@@ -90,18 +90,25 @@ jobs:
           }
           case "$EVENT" in
             pull_request)
-              case "$HEAD_REF" in release-v*) bumped=true ;; esac
-              release=$bumped
-              if [ "$release" = false ] && files=$(git diff --name-only HEAD^1 HEAD); then
-                printf 'changes since base:\n%s\n' "$files" | sed '2,$s/^/  /'
-                printf '%s\n' "$files" \
-                  | grep -E '^(Sources|Tests|Resources|Scripts)/|^Package\.(swift|resolved)$|^Taskfile\.yml$|^VERSION$|^\.github/' \
-                  | grep -qvE '\.md$' || app=false
-              fi
+              app=false
               ;;
             push)
-              if [ "$bumped" = true ] && releasable; then release=true; fi
-              app=$release
+              base=
+              passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-cd.yml --branch main --event push \
+                --status success --limit 1 --json headSha --jq '.[0].headSha // empty' 2>/dev/null || true)
+              if [ "$passed" = "$(git rev-parse HEAD)" ]; then
+                base=HEAD^1
+              elif [ -n "$passed" ] && git fetch -q --deepen=200 origin main && git merge-base --is-ancestor "$passed" HEAD; then
+                base=$passed
+              fi
+              if [ "$bumped" = true ] && releasable; then
+                release=true
+              elif [ -n "$base" ] && files=$(git diff --name-only "$base" HEAD); then
+                printf 'changes since %s:\n%s\n' "$(git rev-parse --short "$base")" "$files" | sed '2,$s/^/  /'
+                built=$(grep -E '^(Sources|Tests|Resources|Scripts)/|^Package\.(swift|resolved)$|^Taskfile\.yml$|^VERSION$|^\.github/' <<< "$files" \
+                  | grep -vE '\.md$' || true)
+                [ -n "$built" ] || app=false
+              fi
               ;;
             *)
               if releasable; then release=true; fi
@@ -113,10 +120,10 @@ jobs:
             echo "version=$version"
           } | tee -a "$GITHUB_OUTPUT"
 
-  # The only macOS job. It tests and builds the DMG, which a pull request
-  # uploads unsigned. A release run instead signs and notarises it on the same
-  # runner and uploads that for `release` to publish, so nothing is built
-  # twice and the publish itself runs on Linux.
+  # The only macOS job, so never on a pull request. It tests and builds the
+  # DMG, uploaded unsigned. A release run instead signs and notarises it on
+  # the same runner and uploads that for `release` to publish, so nothing is
+  # built twice and the publish itself runs on Linux.
   build:
     name: Build
     needs: changes
@@ -124,7 +131,7 @@ jobs:
     runs-on: xcode-27
     timeout-minutes: 60
     env:
-      SIGN: ${{ github.event_name != 'pull_request' && needs.changes.outputs.release == 'true' }}
+      SIGN: ${{ needs.changes.outputs.release == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
